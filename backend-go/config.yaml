@@ -1,0 +1,58 @@
+server:
+  port: 8081
+  mode: debug
+
+database:
+  host: localhost
+  port: 3306
+  username: root
+  password: root
+  dbname: approval_platform
+  charset: utf8mb4
+  max_idle_conns: 10
+  max_open_conns: 100
+
+redis:
+  host: localhost
+  port: 6379
+  password: ""
+  db: 0
+  pool_size: 100
+  min_idle_conns: 10
+
+rabbitmq:
+  host: localhost
+  port: 5672
+  username: guest
+  password: guest
+  vhost: /
+
+jwt:
+  secret: approval-platform-jwt-secret-key-2024
+  expire: 86400
+
+log:
+  level: debug
+  filename: logs/notification.log
+  max_size: 100
+  max_backups: 5
+  max_age: 30
+  compress: true
+
+notification:
+  channels:
+    - in_app
+    - email
+    - sms
+  email:
+    host: smtp.example.com
+    port: 587
+    username: noreply@example.com
+    password: your_password
+    from: noreply@example.com
+  sms:
+    provider: aliyun
+    access_key: your_access_key
+    secret_key: your_secret_key
+    sign_name: 审批平台
+    template_code: SMS_123456789
