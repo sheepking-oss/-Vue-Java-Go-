@@ -504,9 +504,11 @@ const handleWithdraw = async (task) => {
     await withdraw({ applicationId: task.applicationId || task.id, comment: '' })
     ElMessage.success('撤回成功')
     fetchTaskList()
+    fetchStatistics()
   } catch (error) {
     if (error !== 'cancel') {
       console.error('撤回失败:', error)
+      ElMessage.error(error.message || '撤回失败')
     }
   }
 }

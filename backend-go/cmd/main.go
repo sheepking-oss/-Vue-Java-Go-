@@ -64,6 +64,7 @@ func main() {
 		{
 			internal.POST("/send", handler.SendNotification)
 			internal.POST("/batch-send", handler.BatchSendNotification)
+			internal.POST("/invalidate", handler.InvalidateByApplicationId)
 		}
 	}
 

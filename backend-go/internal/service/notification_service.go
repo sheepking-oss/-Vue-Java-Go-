@@ -315,3 +315,30 @@ func PublishToRabbitMQ(req *model.NotificationRequest) error {
 		},
 	)
 }
+
+func InvalidateNotificationsByApplicationId(applicationID uint, action string) (int64, error) {
+	result := config.DB.Model(&model.Notification{}).
+		Where("application_id = ? AND is_read = ?", applicationID, false).
+		Updates(map[string]interface{}{
+			"is_read":   true,
+			"read_time": time.Now(),
+		})
+
+	if result.Error != nil {
+		return 0, result.Error
+	}
+
+	if config.RedisClient != nil {
+		ctx := context.Background()
+		keyPattern := fmt.Sprintf("notification:unread:*")
+		keys, err := config.RedisClient.Keys(ctx, keyPattern).Result()
+		if err == nil {
+			for _, key := range keys {
+				config.RedisClient.Del(ctx, key)
+			}
+		}
+	}
+
+	logger.Infof("Invalidated %d notifications for application %d, action: %s", result.RowsAffected, applicationID, action)
+	return result.RowsAffected, nil
+}
