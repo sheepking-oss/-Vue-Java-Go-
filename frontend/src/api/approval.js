@@ -197,6 +197,21 @@ export function withdraw(data) {
   })
 }
 
+export function getNodeStatus(params) {
+  return request({
+    url: '/approval/action/node/status',
+    method: 'get',
+    params
+  })
+}
+
+export function getApplicationDetail(applicationId) {
+  return request({
+    url: `/approval/action/application/detail/${applicationId}`,
+    method: 'get'
+  })
+}
+
 // 审批历史相关
 export function getApprovalHistory(applicationId) {
   return request({

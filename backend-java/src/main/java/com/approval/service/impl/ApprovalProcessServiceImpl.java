@@ -4,10 +4,7 @@ import com.alibaba.fastjson2.JSON;
 import com.approval.dto.Result;
 import com.approval.entity.*;
 import com.approval.repository.*;
-import com.approval.service.ApprovalProcessService;
-import com.approval.service.ApprovalTemplateService;
-import com.approval.service.PermissionService;
-import com.approval.service.UserService;
+import com.approval.service.*;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
@@ -24,6 +21,7 @@ import org.springframework.web.client.RestTemplate;
 
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -38,6 +36,7 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
     private final ApprovalHistoryRepository approvalHistoryRepository;
     private final ApprovalTemplateService approvalTemplateService;
     private final UserService userService;
+    private final NodeLockService nodeLockService;
     private final RestTemplate restTemplate;
 
     public ApprovalProcessServiceImpl(ApprovalProcessRepository approvalProcessRepository,
@@ -46,6 +45,7 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
                                       ApprovalHistoryRepository approvalHistoryRepository,
                                       ApprovalTemplateService approvalTemplateService,
                                       UserService userService,
+                                      NodeLockService nodeLockService,
                                       RestTemplate restTemplate) {
         this.approvalProcessRepository = approvalProcessRepository;
         this.applicationRepository = applicationRepository;
@@ -53,6 +53,7 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
         this.approvalHistoryRepository = approvalHistoryRepository;
         this.approvalTemplateService = approvalTemplateService;
         this.userService = userService;
+        this.nodeLockService = nodeLockService;
         this.restTemplate = restTemplate;
     }
 
@@ -146,8 +147,9 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
         application.setApplicantName(user.getName());
         application.setApplicantDeptId(user.getDepartmentId());
         application.setFormData(JSON.toJSONString(formData));
-        application.setStatus(1);
+        application.setStatus(Application.STATUS_PENDING);
         application.setSubmitTime(LocalDateTime.now());
+        application.setVersion(0);
         
         applicationRepository.insert(application);
         
@@ -171,177 +173,284 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Result<Boolean> approve(Long taskId, Long userId, String comment) {
+        log.info("开始执行审批操作: taskId={}, userId={}", taskId, userId);
+
         ApprovalTask task = approvalTaskRepository.selectById(taskId);
         if (task == null) {
+            log.error("任务不存在: taskId={}", taskId);
             return Result.error("任务不存在");
         }
         
         if (!task.getAssigneeId().equals(userId)) {
+            log.error("不是您的审批任务: taskId={}, userId={}, assigneeId={}", 
+                taskId, userId, task.getAssigneeId());
             return Result.error("不是您的审批任务");
         }
         
-        if (task.getStatus() != 1) {
-            return Result.error("任务状态不正确");
+        if (task.getStatus() != ApprovalTask.TASK_STATUS_PENDING) {
+            log.error("任务状态不正确: taskId={}, status={}", taskId, task.getStatus());
+            return Result.error("任务状态不正确，当前状态=" + getTaskStatusText(task.getStatus()));
         }
 
-        task.setStatus(3);
-        task.setFinishTime(LocalDateTime.now());
-        task.setRemark("审批通过");
-        approvalTaskRepository.updateById(task);
-
-        Application application = applicationRepository.findById(task.getApplicationId());
-        if (application != null) {
-            ApprovalHistory history = createApprovalHistory(
-                application, task, userId, 
-                userService.getById(userId).getName(),
-                "approve", comment
-            );
-            approvalHistoryRepository.insert(history);
+        if (nodeLockService.isNodeLocked(task.getApplicationId(), task.getNodeId())) {
+            log.warn("节点已被锁定，无法审批: taskId={}", taskId);
+            return Result.error("节点正在被其他操作占用，请稍后重试");
         }
 
-        log.info("审批通过: taskId={}, userId={}", taskId, userId);
-        return Result.success("审批通过", true);
+        boolean locked = nodeLockService.tryLockForApprove(task);
+        if (!locked) {
+            log.warn("获取审批锁失败，可能并发冲突: taskId={}", taskId);
+            return Result.error("系统繁忙，请稍后重试");
+        }
+
+        try {
+            task = approvalTaskRepository.selectById(taskId);
+            task.setStatus(ApprovalTask.TASK_STATUS_APPROVED);
+            task.setFinishTime(LocalDateTime.now());
+            task.setRemark("审批通过");
+            approvalTaskRepository.updateById(task);
+
+            Application application = applicationRepository.findById(task.getApplicationId());
+            if (application != null) {
+                updateApplicationAssignees(application);
+                
+                ApprovalHistory history = createApprovalHistory(
+                    application, task, userId, 
+                    userService.getById(userId).getName(),
+                    "approve", comment
+                );
+                approvalHistoryRepository.insert(history);
+            }
+
+            log.info("审批通过: taskId={}, userId={}", taskId, userId);
+            return Result.success("审批通过", true);
+        } finally {
+            nodeLockService.unlockNode(task.getApplicationId(), task.getNodeId());
+        }
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Result<Boolean> reject(Long taskId, Long userId, String comment) {
+        log.info("开始执行驳回操作: taskId={}, userId={}", taskId, userId);
+
         ApprovalTask task = approvalTaskRepository.selectById(taskId);
         if (task == null) {
+            log.error("任务不存在: taskId={}", taskId);
             return Result.error("任务不存在");
         }
         
         if (!task.getAssigneeId().equals(userId)) {
+            log.error("不是您的审批任务: taskId={}, userId={}, assigneeId={}", 
+                taskId, userId, task.getAssigneeId());
             return Result.error("不是您的审批任务");
         }
         
-        if (task.getStatus() != 1) {
-            return Result.error("任务状态不正确");
+        if (task.getStatus() != ApprovalTask.TASK_STATUS_PENDING) {
+            log.error("任务状态不正确: taskId={}, status={}", taskId, task.getStatus());
+            return Result.error("任务状态不正确，当前状态=" + getTaskStatusText(task.getStatus()));
         }
 
-        task.setStatus(4);
-        task.setFinishTime(LocalDateTime.now());
-        task.setRemark("审批驳回: " + comment);
-        approvalTaskRepository.updateById(task);
-
-        Application application = applicationRepository.findById(task.getApplicationId());
-        if (application != null) {
-            application.setStatus(4);
-            application.setCurrentNodeId(null);
-            application.setCurrentNodeName(null);
-            application.setFinishTime(LocalDateTime.now());
-            applicationRepository.updateById(application);
-
-            ApprovalHistory history = createApprovalHistory(
-                application, task, userId, 
-                userService.getById(userId).getName(),
-                "reject", comment
-            );
-            approvalHistoryRepository.insert(history);
-
-            batchInvalidateTasks(application.getId(), "审批被驳回");
-            notifyNotificationService(application.getId(), "reject");
+        if (nodeLockService.isNodeLocked(task.getApplicationId(), task.getNodeId())) {
+            log.warn("节点已被锁定，无法驳回: taskId={}", taskId);
+            return Result.error("节点正在被其他操作占用，请稍后重试");
         }
 
-        log.info("审批驳回: taskId={}, userId={}", taskId, userId);
-        return Result.success("审批驳回", true);
+        boolean locked = nodeLockService.tryLockForApprove(task);
+        if (!locked) {
+            log.warn("获取驳回锁失败，可能并发冲突: taskId={}", taskId);
+            return Result.error("系统繁忙，请稍后重试");
+        }
+
+        try {
+            task = approvalTaskRepository.selectById(taskId);
+            task.setStatus(ApprovalTask.TASK_STATUS_REJECTED);
+            task.setFinishTime(LocalDateTime.now());
+            task.setRemark("审批驳回: " + comment);
+            approvalTaskRepository.updateById(task);
+
+            Application application = applicationRepository.findById(task.getApplicationId());
+            if (application != null) {
+                application.setStatus(Application.STATUS_REJECTED);
+                application.setCurrentNodeId(null);
+                application.setCurrentNodeName(null);
+                application.setCurrentAssigneeIds(null);
+                application.setCurrentAssigneeNames(null);
+                application.setFinishTime(LocalDateTime.now());
+                applicationRepository.updateById(application);
+
+                ApprovalHistory history = createApprovalHistory(
+                    application, task, userId, 
+                    userService.getById(userId).getName(),
+                    "reject", comment
+                );
+                approvalHistoryRepository.insert(history);
+
+                batchInvalidateTasks(application.getId(), "审批被驳回");
+                notifyNotificationService(application.getId(), "reject");
+            }
+
+            log.info("审批驳回: taskId={}, userId={}", taskId, userId);
+            return Result.success("审批驳回", true);
+        } finally {
+            nodeLockService.unlockNode(task.getApplicationId(), task.getNodeId());
+        }
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Result<Boolean> transfer(Long taskId, Long fromUserId, Long toUserId, String comment) {
+        log.info("开始执行转交操作: taskId={}, from={}, to={}", taskId, fromUserId, toUserId);
+
         ApprovalTask task = approvalTaskRepository.selectById(taskId);
         if (task == null) {
+            log.error("任务不存在: taskId={}", taskId);
             return Result.error("任务不存在");
         }
         
         if (!task.getAssigneeId().equals(fromUserId)) {
+            log.error("不是您的审批任务: taskId={}, fromUserId={}, assigneeId={}", 
+                taskId, fromUserId, task.getAssigneeId());
             return Result.error("不是您的审批任务");
         }
         
-        if (task.getStatus() != 1) {
-            return Result.error("任务状态不正确");
+        if (task.getStatus() != ApprovalTask.TASK_STATUS_PENDING) {
+            log.error("任务状态不正确: taskId={}, status={}", taskId, task.getStatus());
+            return Result.error("任务状态不正确，当前状态=" + getTaskStatusText(task.getStatus()));
         }
 
-        User fromUser = userService.getById(fromUserId);
-        User toUser = userService.getById(toUserId);
-        
-        ApprovalTask newTask = new ApprovalTask();
-        newTask.setApplicationId(task.getApplicationId());
-        newTask.setApplicationNo(task.getApplicationNo());
-        newTask.setNodeId(task.getNodeId());
-        newTask.setNodeName(task.getNodeName());
-        newTask.setNodeType(task.getNodeType());
-        newTask.setAssigneeId(toUserId);
-        newTask.setAssigneeName(toUser != null ? toUser.getName() : "");
-        newTask.setStatus(1);
-        newTask.setAssignTime(LocalDateTime.now());
-        newTask.setRemark("转交自: " + (fromUser != null ? fromUser.getName() : "") + ", 原因: " + comment);
-        approvalTaskRepository.insert(newTask);
-
-        task.setStatus(6);
-        task.setFinishTime(LocalDateTime.now());
-        task.setRemark("已转交给: " + (toUser != null ? toUser.getName() : ""));
-        approvalTaskRepository.updateById(task);
-
-        Application application = applicationRepository.findById(task.getApplicationId());
-        if (application != null) {
-            ApprovalHistory history = createApprovalHistory(
-                application, task, fromUserId, 
-                fromUser != null ? fromUser.getName() : "",
-                "transfer", comment
-            );
-            approvalHistoryRepository.insert(history);
+        if (nodeLockService.isNodeLocked(task.getApplicationId(), task.getNodeId())) {
+            log.warn("节点已被锁定，无法转交: taskId={}", taskId);
+            return Result.error("节点正在被其他操作占用，请稍后重试");
         }
 
-        log.info("转交审批任务: taskId={}, from={}, to={}", taskId, fromUserId, toUserId);
-        return Result.success("转交成功", true);
+        boolean locked = nodeLockService.tryLockForTransfer(task);
+        if (!locked) {
+            log.warn("获取转交锁失败，可能并发冲突: taskId={}", taskId);
+            return Result.error("系统繁忙，请稍后重试");
+        }
+
+        try {
+            task = approvalTaskRepository.selectById(taskId);
+            
+            User fromUser = userService.getById(fromUserId);
+            User toUser = userService.getById(toUserId);
+            
+            ApprovalTask newTask = new ApprovalTask();
+            newTask.setApplicationId(task.getApplicationId());
+            newTask.setApplicationNo(task.getApplicationNo());
+            newTask.setNodeId(task.getNodeId());
+            newTask.setNodeName(task.getNodeName());
+            newTask.setNodeType(task.getNodeType());
+            newTask.setAssigneeId(toUserId);
+            newTask.setAssigneeName(toUser != null ? toUser.getName() : "");
+            newTask.setStatus(ApprovalTask.TASK_STATUS_PENDING);
+            newTask.setAssignTime(LocalDateTime.now());
+            newTask.setRemark("转交自: " + (fromUser != null ? fromUser.getName() : "") + ", 原因: " + comment);
+            newTask.setParentTaskId(task.getId());
+            newTask.setNodeStatus(ApprovalTask.NODE_STATUS_NORMAL);
+            approvalTaskRepository.insert(newTask);
+
+            task.setStatus(ApprovalTask.TASK_STATUS_TRANSFERRED);
+            task.setFinishTime(LocalDateTime.now());
+            task.setRemark("已转交给: " + (toUser != null ? toUser.getName() : ""));
+            approvalTaskRepository.updateById(task);
+
+            Application application = applicationRepository.findById(task.getApplicationId());
+            if (application != null) {
+                updateApplicationAssignees(application);
+                
+                ApprovalHistory history = createApprovalHistory(
+                    application, task, fromUserId, 
+                    fromUser != null ? fromUser.getName() : "",
+                    "transfer", comment
+                );
+                approvalHistoryRepository.insert(history);
+            }
+
+            log.info("转交审批任务成功: taskId={}, from={}, to={}", taskId, fromUserId, toUserId);
+            return Result.success("转交成功", true);
+        } finally {
+            nodeLockService.unlockNode(task.getApplicationId(), task.getNodeId());
+        }
     }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Result<Boolean> addSign(Long taskId, Long userId, Long signUserId, String comment) {
+        log.info("开始执行加签操作: taskId={}, from={}, signUser={}", taskId, userId, signUserId);
+
         ApprovalTask task = approvalTaskRepository.selectById(taskId);
         if (task == null) {
+            log.error("任务不存在: taskId={}", taskId);
             return Result.error("任务不存在");
         }
         
         if (!task.getAssigneeId().equals(userId)) {
+            log.error("不是您的审批任务: taskId={}, userId={}, assigneeId={}", 
+                taskId, userId, task.getAssigneeId());
             return Result.error("不是您的审批任务");
         }
         
-        if (task.getStatus() != 1) {
-            return Result.error("任务状态不正确");
+        if (task.getStatus() != ApprovalTask.TASK_STATUS_PENDING) {
+            log.error("任务状态不正确: taskId={}, status={}", taskId, task.getStatus());
+            return Result.error("任务状态不正确，当前状态=" + getTaskStatusText(task.getStatus()));
         }
 
-        User currentUser = userService.getById(userId);
-        User signUser = userService.getById(signUserId);
-        
-        ApprovalTask newTask = new ApprovalTask();
-        newTask.setApplicationId(task.getApplicationId());
-        newTask.setApplicationNo(task.getApplicationNo());
-        newTask.setNodeId(task.getNodeId());
-        newTask.setNodeName(task.getNodeName());
-        newTask.setNodeType("add_sign");
-        newTask.setAssigneeId(signUserId);
-        newTask.setAssigneeName(signUser != null ? signUser.getName() : "");
-        newTask.setStatus(1);
-        newTask.setAssignTime(LocalDateTime.now());
-        newTask.setRemark("加签自: " + (currentUser != null ? currentUser.getName() : "") + ", 原因: " + comment);
-        approvalTaskRepository.insert(newTask);
-
-        Application application = applicationRepository.findById(task.getApplicationId());
-        if (application != null) {
-            ApprovalHistory history = createApprovalHistory(
-                application, task, userId, 
-                currentUser != null ? currentUser.getName() : "",
-                "add_sign", comment
-            );
-            approvalHistoryRepository.insert(history);
+        if (nodeLockService.isNodeLocked(task.getApplicationId(), task.getNodeId())) {
+            log.warn("节点已被锁定，无法加签: taskId={}", taskId);
+            return Result.error("节点正在被其他操作占用，请稍后重试");
         }
 
-        log.info("加签审批任务: taskId={}, from={}, signUser={}", taskId, userId, signUserId);
-        return Result.success("加签成功", true);
+        boolean locked = nodeLockService.tryLockForAddSign(task);
+        if (!locked) {
+            log.warn("获取加签锁失败，可能并发冲突: taskId={}", taskId);
+            return Result.error("系统繁忙，请稍后重试");
+        }
+
+        try {
+            task = approvalTaskRepository.selectById(taskId);
+            
+            User currentUser = userService.getById(userId);
+            User signUser = userService.getById(signUserId);
+            
+            ApprovalTask newTask = new ApprovalTask();
+            newTask.setApplicationId(task.getApplicationId());
+            newTask.setApplicationNo(task.getApplicationNo());
+            newTask.setNodeId(task.getNodeId());
+            newTask.setNodeName(task.getNodeName());
+            newTask.setNodeType("add_sign");
+            newTask.setAssigneeId(signUserId);
+            newTask.setAssigneeName(signUser != null ? signUser.getName() : "");
+            newTask.setStatus(ApprovalTask.TASK_STATUS_PENDING);
+            newTask.setAssignTime(LocalDateTime.now());
+            newTask.setRemark("加签自: " + (currentUser != null ? currentUser.getName() : "") + ", 原因: " + comment);
+            newTask.setParentTaskId(task.getId());
+            newTask.setAddSignType("before");
+            newTask.setNodeStatus(ApprovalTask.NODE_STATUS_NORMAL);
+            approvalTaskRepository.insert(newTask);
+
+            task.setStatus(ApprovalTask.TASK_STATUS_ADD_SIGN_BEFORE);
+            task.setRemark("等待加签人处理: " + (signUser != null ? signUser.getName() : ""));
+            approvalTaskRepository.updateById(task);
+
+            Application application = applicationRepository.findById(task.getApplicationId());
+            if (application != null) {
+                updateApplicationAssignees(application);
+                
+                ApprovalHistory history = createApprovalHistory(
+                    application, task, userId, 
+                    currentUser != null ? currentUser.getName() : "",
+                    "add_sign", comment
+                );
+                approvalHistoryRepository.insert(history);
+            }
+
+            log.info("加签审批任务成功: taskId={}, from={}, signUser={}", taskId, userId, signUserId);
+            return Result.success("加签成功", true);
+        } finally {
+            nodeLockService.unlockNode(task.getApplicationId(), task.getNodeId());
+        }
     }
 
     @Override
@@ -365,9 +474,10 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
             task.setNodeType("cc");
             task.setAssigneeId(ccUserId);
             task.setAssigneeName(ccUser != null ? ccUser.getName() : "");
-            task.setStatus(1);
+            task.setStatus(ApprovalTask.TASK_STATUS_PENDING);
             task.setAssignTime(LocalDateTime.now());
             task.setRemark("抄送人: " + (user != null ? user.getName() : "") + ", 评论: " + comment);
+            task.setNodeStatus(ApprovalTask.NODE_STATUS_NORMAL);
             approvalTaskRepository.insert(task);
         }
 
@@ -387,7 +497,7 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
             return Result.error("只有发起人可以催办");
         }
 
-        if (application.getStatus() != 1 && application.getStatus() != 2) {
+        if (application.getStatus() != Application.STATUS_PENDING && application.getStatus() != Application.STATUS_PROCESSING) {
             return Result.error("当前状态不可催办");
         }
 
@@ -433,9 +543,17 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
             return Result.error("只有发起人可以撤回");
         }
 
-        if (application.getStatus() != 1 && application.getStatus() != 2) {
+        if (application.getStatus() != Application.STATUS_PENDING && application.getStatus() != Application.STATUS_PROCESSING) {
             log.error("当前状态不可撤回: applicationId={}, status={}", applicationId, application.getStatus());
             return Result.error("当前状态不可撤回，状态=" + getStatusText(application.getStatus()));
+        }
+
+        if (application.getCurrentNodeId() != null) {
+            int lockedCount = approvalTaskRepository.countLockedNodes(applicationId, application.getCurrentNodeId());
+            if (lockedCount > 0) {
+                log.warn("节点已被锁定，无法撤回: applicationId={}", applicationId);
+                return Result.error("节点正在被其他操作占用，请稍后重试");
+            }
         }
 
         ApprovalTemplate template = approvalTemplateService.getById(application.getTemplateId());
@@ -461,9 +579,11 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
             }
         }
 
-        application.setStatus(5);
+        application.setStatus(Application.STATUS_WITHDRAWN);
         application.setCurrentNodeId(null);
         application.setCurrentNodeName(null);
+        application.setCurrentAssigneeIds(null);
+        application.setCurrentAssigneeNames(null);
         application.setFinishTime(LocalDateTime.now());
         applicationRepository.updateById(application);
         log.info("更新申请单状态为已撤回: applicationId={}", applicationId);
@@ -504,13 +624,44 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
         }
 
         for (ApprovalTask task : tasks) {
-            task.setStatus(5);
+            task.setStatus(ApprovalTask.TASK_STATUS_WITHDRAWN);
             task.setFinishTime(LocalDateTime.now());
             task.setRemark(remark);
             approvalTaskRepository.updateById(task);
         }
 
         return tasks.size();
+    }
+
+    private void updateApplicationAssignees(Application application) {
+        if (application.getCurrentNodeId() == null) {
+            return;
+        }
+
+        List<ApprovalTask> activeTasks = approvalTaskRepository.findActiveTasksByNodeId(
+            application.getId(), application.getCurrentNodeId()
+        );
+
+        if (CollectionUtils.isEmpty(activeTasks)) {
+            application.setCurrentAssigneeIds(null);
+            application.setCurrentAssigneeNames(null);
+        } else {
+            String assigneeIds = activeTasks.stream()
+                .map(t -> t.getAssigneeId() != null ? t.getAssigneeId().toString() : "")
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.joining(","));
+            String assigneeNames = activeTasks.stream()
+                .map(t -> t.getAssigneeName() != null ? t.getAssigneeName() : "")
+                .filter(s -> !s.isEmpty())
+                .collect(Collectors.joining(","));
+            
+            application.setCurrentAssigneeIds(assigneeIds);
+            application.setCurrentAssigneeNames(assigneeNames);
+        }
+
+        applicationRepository.updateById(application);
+        log.info("更新申请单当前处理人: applicationId={}, assigneeIds={}, assigneeNames={}",
+            application.getId(), application.getCurrentAssigneeIds(), application.getCurrentAssigneeNames());
     }
 
     private void notifyNotificationService(Long applicationId, String action) {
@@ -560,12 +711,95 @@ public class ApprovalProcessServiceImpl extends ServiceImpl<ApprovalProcessRepos
     private String getStatusText(Integer status) {
         if (status == null) return "未知";
         switch (status) {
-            case 1: return "待审批";
-            case 2: return "审批中";
-            case 3: return "已通过";
-            case 4: return "已驳回";
-            case 5: return "已撤回";
+            case Application.STATUS_DRAFT: return "草稿";
+            case Application.STATUS_PENDING: return "待审批";
+            case Application.STATUS_PROCESSING: return "审批中";
+            case Application.STATUS_APPROVED: return "已通过";
+            case Application.STATUS_REJECTED: return "已驳回";
+            case Application.STATUS_WITHDRAWN: return "已撤回";
             default: return "未知(" + status + ")";
         }
+    }
+
+    private String getTaskStatusText(Integer status) {
+        if (status == null) return "未知";
+        switch (status) {
+            case ApprovalTask.TASK_STATUS_PENDING: return "待处理";
+            case ApprovalTask.TASK_STATUS_PROCESSING: return "处理中";
+            case ApprovalTask.TASK_STATUS_APPROVED: return "已通过";
+            case ApprovalTask.TASK_STATUS_REJECTED: return "已驳回";
+            case ApprovalTask.TASK_STATUS_WITHDRAWN: return "已撤回";
+            case ApprovalTask.TASK_STATUS_TRANSFERRED: return "已转交";
+            case ApprovalTask.TASK_STATUS_ADD_SIGN_BEFORE: return "加签前";
+            case ApprovalTask.TASK_STATUS_ADD_SIGN_AFTER: return "加签后";
+            default: return "未知(" + status + ")";
+        }
+    }
+
+    @Override
+    public Result<Map<String, Object>> getNodeStatus(Long applicationId, Long nodeId) {
+        if (applicationId == null || nodeId == null) {
+            return Result.error("参数错误");
+        }
+
+        Application application = applicationRepository.findById(applicationId);
+        if (application == null) {
+            return Result.error("申请单不存在");
+        }
+
+        int lockedCount = approvalTaskRepository.countLockedNodes(applicationId, nodeId);
+        List<ApprovalTask> activeTasks = approvalTaskRepository.findActiveTasksByNodeId(applicationId, nodeId);
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("applicationId", applicationId);
+        result.put("nodeId", nodeId);
+        result.put("isLocked", lockedCount > 0);
+        result.put("lockedCount", lockedCount);
+        result.put("lockStatusText", lockedCount > 0 ? nodeLockService.getLockStatusText(null) : "正常");
+        result.put("activeTaskCount", activeTasks.size());
+        
+        List<Map<String, Object>> tasksInfo = new ArrayList<>();
+        for (ApprovalTask task : activeTasks) {
+            Map<String, Object> taskInfo = new HashMap<>();
+            taskInfo.put("taskId", task.getId());
+            taskInfo.put("assigneeId", task.getAssigneeId());
+            taskInfo.put("assigneeName", task.getAssigneeName());
+            taskInfo.put("nodeType", task.getNodeType());
+            taskInfo.put("status", task.getStatus());
+            taskInfo.put("statusText", getTaskStatusText(task.getStatus()));
+            taskInfo.put("nodeStatus", task.getNodeStatus());
+            taskInfo.put("nodeStatusText", nodeLockService.getLockStatusText(task.getNodeStatus()));
+            tasksInfo.add(taskInfo);
+        }
+        result.put("activeTasks", tasksInfo);
+
+        result.put("currentAssigneeIds", application.getCurrentAssigneeIds());
+        result.put("currentAssigneeNames", application.getCurrentAssigneeNames());
+
+        return Result.success(result);
+    }
+
+    @Override
+    public Result<List<ApprovalTask>> getActiveTasksByNode(Long applicationId, Long nodeId) {
+        if (applicationId == null || nodeId == null) {
+            return Result.error("参数错误");
+        }
+
+        List<ApprovalTask> tasks = approvalTaskRepository.findActiveTasksByNodeId(applicationId, nodeId);
+        return Result.success(tasks);
+    }
+
+    @Override
+    public Result<Application> getApplicationDetail(Long applicationId) {
+        if (applicationId == null) {
+            return Result.error("申请单ID不能为空");
+        }
+
+        Application application = applicationRepository.findById(applicationId);
+        if (application == null) {
+            return Result.error("申请单不存在");
+        }
+
+        return Result.success(application);
     }
 }

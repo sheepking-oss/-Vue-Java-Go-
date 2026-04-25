@@ -221,4 +221,25 @@ public class ApprovalActionController {
 
         return approvalProcessService.withdraw(applicationId, userId, comment);
     }
+
+    @GetMapping("/node/status")
+    public Result<Map<String, Object>> getNodeStatus(
+            @RequestParam(required = false) Long applicationId,
+            @RequestParam(required = false) Long nodeId,
+            @RequestParam(required = false) Long taskId) {
+        
+        if (taskId != null && (applicationId == null || nodeId == null)) {
+            return Result.success(Map.of(
+                "message", "请同时提供 applicationId 和 nodeId",
+                "taskId", taskId
+            ));
+        }
+
+        return approvalProcessService.getNodeStatus(applicationId, nodeId);
+    }
+
+    @GetMapping("/application/detail/{applicationId}")
+    public Result<com.approval.entity.Application> getApplicationDetail(@PathVariable Long applicationId) {
+        return approvalProcessService.getApplicationDetail(applicationId);
+    }
 }

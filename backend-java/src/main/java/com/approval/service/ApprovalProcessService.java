@@ -2,6 +2,7 @@ package com.approval.service;
 
 import com.approval.dto.Result;
 import com.approval.entity.ApprovalProcess;
+import com.approval.entity.ApprovalTask;
 import com.approval.entity.Application;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.IService;
@@ -36,4 +37,10 @@ public interface ApprovalProcessService extends IService<ApprovalProcess> {
     Result<Boolean> urge(Long applicationId, Long userId, String comment);
 
     Result<Boolean> withdraw(Long applicationId, Long userId, String comment);
+
+    Result<Map<String, Object>> getNodeStatus(Long applicationId, Long nodeId);
+
+    Result<List<ApprovalTask>> getActiveTasksByNode(Long applicationId, Long nodeId);
+
+    Result<Application> getApplicationDetail(Long applicationId);
 }
