@@ -217,3 +217,57 @@ func BatchSendNotification(c *gin.Context) {
 		"message": "批量发送成功",
 	})
 }
+
+func InvalidateByApplicationId(c *gin.Context) {
+	var req map[string]interface{}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "参数错误: " + err.Error(),
+		})
+		return
+	}
+
+	applicationIDVal, ok := req["applicationId"]
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"code":    400,
+			"message": "缺少 applicationId 参数",
+		})
+		return
+	}
+
+	var applicationID uint
+	switch v := applicationIDVal.(type) {
+	case float64:
+		applicationID = uint(v)
+	case int:
+		applicationID = uint(v)
+	case int64:
+		applicationID = uint(v)
+	}
+
+	action, _ := req["action"].(string)
+
+	count, err := service.InvalidateNotificationsByApplicationId(applicationID, action)
+	if err != nil {
+		logger.Errorf("Failed to invalidate notifications: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"code":    500,
+			"message": "失效通知失败",
+		})
+		return
+	}
+
+	logger.Infof("Invalidated %d notifications for application %d, action: %s", count, applicationID, action)
+
+	c.JSON(http.StatusOK, gin.H{
+		"code":    200,
+		"message": "失效成功",
+		"data": map[string]interface{}{
+			"count":         count,
+			"applicationId": applicationID,
+			"action":        action,
+		},
+	})
+}
