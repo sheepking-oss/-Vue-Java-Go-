@@ -1,6 +1,7 @@
 package com.approval.entity;
 
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.baomidou.mybatisplus.annotation.Version;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 
@@ -38,4 +39,27 @@ public class ApprovalTask extends BaseEntity {
     private LocalDateTime lastUrgeTime;
 
     private String remark;
+
+    @Version
+    private Integer version;
+
+    private Long parentTaskId;
+
+    private String addSignType;
+
+    private Integer nodeStatus;
+
+    public static final int TASK_STATUS_PENDING = 1;
+    public static final int TASK_STATUS_PROCESSING = 2;
+    public static final int TASK_STATUS_APPROVED = 3;
+    public static final int TASK_STATUS_REJECTED = 4;
+    public static final int TASK_STATUS_WITHDRAWN = 5;
+    public static final int TASK_STATUS_TRANSFERRED = 6;
+    public static final int TASK_STATUS_ADD_SIGN_BEFORE = 7;
+    public static final int TASK_STATUS_ADD_SIGN_AFTER = 8;
+
+    public static final int NODE_STATUS_NORMAL = 0;
+    public static final int NODE_STATUS_ADD_SIGN_LOCKED = 1;
+    public static final int NODE_STATUS_TRANSFER_LOCKED = 2;
+    public static final int NODE_STATUS_APPROVE_LOCKED = 3;
 }

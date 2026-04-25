@@ -329,7 +329,7 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import dayjs from 'dayjs'
-import { getTodoList, approve, reject, transfer, addSign, urge, withdraw } from '@/api/approval'
+import { getTodoList, approve, reject, transfer, addSign, urge, withdraw, getNodeStatus } from '@/api/approval'
 import { useUserStore } from '@/store'
 
 const router = useRouter()
@@ -471,7 +471,37 @@ const handleViewDetail = (task) => {
   router.push(`/application/detail/${task.applicationId || task.id}`)
 }
 
-const handleApprove = (task) => {
+const checkNodeStatus = async (task) => {
+  if (!task.applicationId || !task.nodeId) {
+    return { available: true }
+  }
+
+  try {
+    const res = await getNodeStatus({
+      applicationId: task.applicationId,
+      nodeId: task.nodeId
+    })
+    if (res.code === 200 && res.data) {
+      return {
+        available: !res.data.isLocked,
+        isLocked: res.data.isLocked,
+        lockStatusText: res.data.lockStatusText,
+        activeTaskCount: res.data.activeTaskCount
+      }
+    }
+  } catch (error) {
+    console.warn('检查节点状态失败:', error)
+  }
+  return { available: true }
+}
+
+const handleApprove = async (task) => {
+  const status = await checkNodeStatus(task)
+  if (!status.available) {
+    ElMessage.warning(`节点正在被其他操作占用：${status.lockStatusText || '加签/转交操作进行中'}，请稍后重试`)
+    return
+  }
+
   currentTask.value = task
   approveForm.action = 'approve'
   approveForm.comment = ''
@@ -479,14 +509,26 @@ const handleApprove = (task) => {
   approveDialogVisible.value = true
 }
 
-const handleTransfer = (task) => {
+const handleTransfer = async (task) => {
+  const status = await checkNodeStatus(task)
+  if (!status.available) {
+    ElMessage.warning(`节点正在被其他操作占用：${status.lockStatusText || '加签/审批操作进行中'}，请稍后重试`)
+    return
+  }
+
   currentTask.value = task
   transferForm.targetUserId = null
   transferForm.comment = ''
   transferDialogVisible.value = true
 }
 
-const handleAddSign = (task) => {
+const handleAddSign = async (task) => {
+  const status = await checkNodeStatus(task)
+  if (!status.available) {
+    ElMessage.warning(`节点正在被其他操作占用：${status.lockStatusText || '转交/审批操作进行中'}，请稍后重试`)
+    return
+  }
+
   currentTask.value = task
   addSignForm.type = 'after'
   addSignForm.targetUserIds = []
@@ -504,9 +546,11 @@ const handleWithdraw = async (task) => {
     await withdraw({ applicationId: task.applicationId || task.id, comment: '' })
     ElMessage.success('撤回成功')
     fetchTaskList()
+    fetchStatistics()
   } catch (error) {
     if (error !== 'cancel') {
       console.error('撤回失败:', error)
+      ElMessage.error(error.message || '撤回失败')
     }
   }
 }
@@ -551,6 +595,12 @@ const submitApprove = async () => {
     fetchStatistics()
   } catch (error) {
     console.error('审批失败:', error)
+    const errorMsg = error?.response?.data?.message || error?.message || '审批失败'
+    if (errorMsg.includes('锁定') || errorMsg.includes('系统繁忙') || errorMsg.includes('占用')) {
+      ElMessage.warning(errorMsg + '，请刷新页面后重试')
+    } else {
+      ElMessage.error(errorMsg)
+    }
   } finally {
     submitting.value = false
   }
@@ -575,8 +625,15 @@ const submitTransfer = async () => {
     ElMessage.success('转交成功')
     transferDialogVisible.value = false
     fetchTaskList()
+    fetchStatistics()
   } catch (error) {
     console.error('转交失败:', error)
+    const errorMsg = error?.response?.data?.message || error?.message || '转交失败'
+    if (errorMsg.includes('锁定') || errorMsg.includes('系统繁忙') || errorMsg.includes('占用')) {
+      ElMessage.warning(errorMsg + '，请刷新页面后重试')
+    } else {
+      ElMessage.error(errorMsg)
+    }
   } finally {
     submitting.value = false
   }
@@ -601,8 +658,15 @@ const submitAddSign = async () => {
     ElMessage.success('加签成功')
     addSignDialogVisible.value = false
     fetchTaskList()
+    fetchStatistics()
   } catch (error) {
     console.error('加签失败:', error)
+    const errorMsg = error?.response?.data?.message || error?.message || '加签失败'
+    if (errorMsg.includes('锁定') || errorMsg.includes('系统繁忙') || errorMsg.includes('占用')) {
+      ElMessage.warning(errorMsg + '，请刷新页面后重试')
+    } else {
+      ElMessage.error(errorMsg)
+    }
   } finally {
     submitting.value = false
   }

@@ -1,6 +1,7 @@
 package com.approval.entity;
 
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.baomidou.mybatisplus.annotation.Version;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 
@@ -40,4 +41,18 @@ public class Application extends BaseEntity {
     private LocalDateTime finishTime;
 
     private String remark;
+
+    @Version
+    private Integer version;
+
+    private String currentAssigneeIds;
+
+    private String currentAssigneeNames;
+
+    public static final int STATUS_DRAFT = 0;
+    public static final int STATUS_PENDING = 1;
+    public static final int STATUS_PROCESSING = 2;
+    public static final int STATUS_APPROVED = 3;
+    public static final int STATUS_REJECTED = 4;
+    public static final int STATUS_WITHDRAWN = 5;
 }
